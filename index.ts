@@ -42,10 +42,12 @@ async function runSubagent(
 	cwd: string,
 	task: string,
 	skills: string[],
+	projectTrusted: boolean,
 	signal?: AbortSignal,
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	if (signal?.aborted) throw new Error("Subagent aborted");
+	const args = ["--mode", "json", "-p", "--no-session", projectTrusted ? "--approve" : "--no-approve"];
 
 	for (const skill of skills) {
 		args.push("--skill", skill);
@@ -69,6 +71,7 @@ async function runSubagent(
 			args.push(`Task: ${task}`);
 		}
 
+		if (signal?.aborted) throw new Error("Subagent aborted");
 		const invocation = getPiInvocation(args);
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
@@ -132,25 +135,26 @@ async function runSubagent(
 		});
 
 		const exitCode = await new Promise<number>((resolve) => {
+			let escalation: NodeJS.Timeout | undefined;
 			const onAbort = () => {
 				proc.kill("SIGTERM");
-				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
+				escalation = setTimeout(() => {
+					if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+					// Descendants may still hold inherited pipes open after Pi exits.
+					proc.stdout.destroy();
+					proc.stderr.destroy();
 				}, 5000);
 			};
-
-			if (signal?.aborted) {
-				onAbort();
-			} else {
-				signal?.addEventListener("abort", onAbort, { once: true });
-			}
+			signal?.addEventListener("abort", onAbort, { once: true });
 
 			proc.on("close", (code) => {
+				clearTimeout(escalation);
 				signal?.removeEventListener("abort", onAbort);
 				if (buffer.trim()) processLine(buffer);
 				resolve(code ?? 0);
 			});
 			proc.on("error", () => {
+				clearTimeout(escalation);
 				signal?.removeEventListener("abort", onAbort);
 				resolve(1);
 			});
@@ -209,7 +213,7 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			try {
-				const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], signal, onUpdate);
+				const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], ctx.isProjectTrusted(), signal, onUpdate);
 				return {
 					content: [{ type: "text", text: output || "(no output)" }],
 					details: undefined,

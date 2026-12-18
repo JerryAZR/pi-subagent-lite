@@ -17,3 +17,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit
+      - run: node --experimental-strip-types --test test/*.test.mjs
