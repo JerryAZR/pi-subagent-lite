@@ -12,7 +12,7 @@ import register from '../index.ts';
 process.argv[1] = fileURLToPath(new URL('./fake-pi.mjs', import.meta.url));
 delete process.env.PI_SUBAGENT_LITE_DISABLE;
 let tool, cwd;
-register({ registerTool(value) { tool = value; } });
+register({ on() {}, registerTool(value) { tool = value; } });
 const run = (task, signal, update) => tool.execute('id', { task }, signal, update, { cwd, isProjectTrusted: () => false });
 
 beforeEach(() => {
@@ -75,6 +75,7 @@ test('bounds final output and rejects oversized JSON events', async () => {
 	const result = await run('huge');
 	assert.equal(result.content[0].text, 'x'.repeat(65536) + '\n[truncated]');
 	await assert.rejects(run('oversized event'), /size limit/);
+	await assert.rejects(run('reordered reply'), /size limit/);
 	assert.equal((await run('replacement')).content[0].text, 'replacement');
 });
 

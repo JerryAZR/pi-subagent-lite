@@ -31,6 +31,12 @@ switch (process.argv.at(-1)) {
 	case 'Task: huge':
 		console.log(message('x'.repeat(100000)));
 		break;
+	case 'Task: reordered reply':
+		console.log(message('stale'));
+		console.log(JSON.stringify({ type: 'message_end', message: {
+			content: [{ type: 'text', text: 'x'.repeat(9 * 1024 * 1024) }], role: 'assistant',
+		} }));
+		break;
 	case 'Task: oversized event':
 	case 'Task: replacement':
 		console.log(message('stale'));

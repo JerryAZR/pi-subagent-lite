@@ -172,9 +172,12 @@ async function runSubagent(
 				if (buffer.length > MAX_EVENT_CHARS) {
 					// Pi repeats the entire transcript in agent_end. Drop the rest
 					// of this line without losing the last complete assistant reply.
-					if (/^\s*\{\s*"type"\s*:\s*"message_end"\s*,\s*"message"\s*:\s*\{\s*"role"\s*:\s*"assistant"/.test(buffer)) {
-						oversizedReply = true;
-					}
+					// If the event or role is still unknown at the cutoff, don't
+					// silently return stale text from a preceding turn.
+					const prefix = buffer.slice(0, 512);
+					const type = /^\s*\{\s*"type"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
+					const role = /"message"\s*:\s*\{\s*"role"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
+					if (!type || (type === "message_end" && (!role || role === "assistant"))) oversizedReply = true;
 					skipping = true;
 					buffer = "";
 				}
