@@ -1,6 +1,7 @@
 import { execFileSync, type ChildProcessByStdio } from "node:child_process";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { onExit } from "signal-exit";
 
 // Pi starts bash in a new process group. Find descendant group leaders before
 // signaling Pi, while the parent-child relationships are still available.
@@ -42,34 +43,6 @@ function signalGroups(groups: Set<number>, signal: NodeJS.Signals | 0): void {
 	}
 }
 
-// Detached groups no longer receive terminal interrupts with their host.
-// Keep one cleanup hook for concurrent calls and defer to Pi's own handlers.
-const active = new Set<() => void>();
-const hostSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-function onExit() {
-	for (const kill of active) kill();
-}
-function onSignal(signal: NodeJS.Signals) {
-	if (process.listenerCount(signal) > 1) return;
-	process.off(signal, onSignal);
-	onExit();
-	process.kill(process.pid, signal);
-}
-function watchHost(kill: () => void) {
-	if (active.size === 0) {
-		process.on("exit", onExit);
-		for (const signal of hostSignals) process.prependListener(signal, onSignal);
-	}
-	active.add(kill);
-	return () => {
-		active.delete(kill);
-		if (active.size === 0) {
-			process.off("exit", onExit);
-			for (const signal of hostSignals) process.off(signal, onSignal);
-		}
-	};
-}
-
 /** The caller must spawn Pi as a process group leader on POSIX. */
 export async function waitForClose(
 	proc: ChildProcessByStdio<null, Readable, Readable>,
@@ -85,14 +58,17 @@ export async function waitForClose(
 		proc.stderr.destroy();
 	};
 
-	const unwatch = process.platform === "win32" ? undefined : watchHost(() => {
-		if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
+	// Use the same signal-exit protocol as Pi's lockfile dependency rather
+	// than adding competing SIGINT/SIGTERM handlers to the host.
+	const unwatch = process.platform === "win32" ? undefined : onExit(() => {
+		if (!proc.pid) return;
+		groups.add(proc.pid);
+		if (proc.exitCode === null && proc.signalCode === null) {
 			for (const group of processGroups(proc.pid)) groups.add(group);
 		}
 		signalGroups(groups, "SIGKILL");
 	});
 	await new Promise<void>((resolve) => {
-		let closed = false;
 		const stop = (reason: Error) => {
 			if (failure) return;
 			failure = reason;
@@ -114,29 +90,33 @@ export async function waitForClose(
 				signalGroups(groups, "SIGKILL");
 				groups.clear();
 				endDrain();
-				if (closed) resolve();
+				// A process blocked in kernel I/O may not emit close even after SIGKILL.
+				proc.unref();
+				finish();
 			}, 5000);
 		};
 		const onAbort = () => stop(new Error("Subagent aborted"));
 		const deadline = timeoutMs ? setTimeout(() => stop(new Error(`Subagent timed out after ${timeoutMs} ms`)), timeoutMs) : undefined;
 		signal?.addEventListener("abort", onAbort, { once: true });
 		proc.once("error", (err) => { failure ??= err; });
-		proc.once("exit", () => {
+		const onExitProcess = () => {
 			// A descendant may keep the CLI's pipes open indefinitely.
 			clearTimeout(deadline);
 			drain = setTimeout(endDrain, 500);
-		});
-		proc.once("close", () => {
-			closed = true;
+		};
+		const finish = () => {
 			clearTimeout(deadline);
+			clearTimeout(escalation);
 			clearTimeout(drain);
 			signal?.removeEventListener("abort", onAbort);
+			proc.off("exit", onExitProcess);
+			resolve();
+		};
+		proc.once("exit", onExitProcess);
+		proc.once("close", () => {
 			// A process group may outlive both its leader and its pipes.
 			signalGroups(groups, 0);
-			if (!groups.size) {
-				clearTimeout(escalation);
-				resolve();
-			}
+			if (!groups.size) finish();
 		});
 		if (signal?.aborted) onAbort();
 	});

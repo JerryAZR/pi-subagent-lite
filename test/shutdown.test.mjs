@@ -33,6 +33,41 @@ test('interrupting a host with default signal handling stops detached work', pos
 	await assertStopped(Number(data));
 });
 
+test('host SIGTERM with Pi lockfile handlers stops helpers during pipe drain', posix, async () => {
+	const cliCode = `
+		const { spawn } = require('node:child_process');
+		const child = spawn(process.execPath, ['-e', '${sleeper}'], { stdio: 'inherit' });
+		console.log(child.pid);
+		child.unref();
+	`;
+	const code = `
+		import 'proper-lockfile';
+		import { spawn } from 'node:child_process';
+		import { waitForClose } from './shutdown.ts';
+		const cli = spawn(process.execPath, ['-e', ${JSON.stringify(cliCode)}], ${JSON.stringify(childOptions)});
+		const done = waitForClose(cli);
+		let pid;
+		cli.stdout.on('data', data => { pid = Number(data); });
+		cli.once('exit', () => console.log(pid));
+		await done;
+	`;
+	const host = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', code], childOptions);
+	const [data] = await once(host.stdout, 'data');
+	const exited = once(host, 'exit');
+	host.kill('SIGTERM');
+	const [, signal] = await exited;
+	assert.equal(signal, 'SIGTERM');
+	await assertStopped(Number(data));
+});
+
+test('deadline settles even when the child never emits close', posix, async () => {
+	const cli = spawn(process.execPath, ['-e', sleeper], childOptions);
+	const done = waitForClose(cli, undefined, 50);
+	// Simulate a child handle that never completes its close notification.
+	cli.removeAllListeners('close');
+	await assert.rejects(done, /timed out/);
+});
+
 test('abort during pipe draining still stops helpers in the exited CLI group', posix, async () => {
 	const code = `
 		const { spawn } = require('node:child_process');

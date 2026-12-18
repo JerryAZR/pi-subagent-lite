@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import register from '../index.ts';
 
@@ -16,14 +19,19 @@ if (process.argv.includes('--no-session')) {
 } else {
 	process.argv[1] = fileURLToPath(import.meta.url);
 	delete process.env.PI_SUBAGENT_LITE_DISABLE;
-	let tool;
-	register({ registerTool(value) { tool = value; } });
+	let tool, start;
+	register({
+		registerTool(value) { tool = value; },
+		on(event, callback) { if (event === 'session_start') start = callback; },
+	});
 	for (const [trusted, flags, expected] of [
 		[false, [], '--no-approve'],
 		[false, ['--approve'], '--no-approve'],
 		[true, [], 'default'],
 		[true, ['--approve'], '--approve'],
 		[true, ['-a'], '--approve'],
+		[true, ['--agent-dir', '--approve'], 'default'],
+		[true, ['--', '--approve'], 'default'],
 	]) {
 		test(`trust=${trusted}, parent flags=${flags}: child uses ${expected}`, async () => {
 			process.argv.splice(2, Infinity, ...flags);
@@ -32,6 +40,19 @@ if (process.argv.includes('--no-session')) {
 			assert.equal(result.content[0].text, expected);
 		});
 	}
+	test('only propagates implicit session trust when resources existed at session start', async t => {
+		process.argv.splice(2);
+		const cwd = mkdtempSync(join(tmpdir(), 'trust-test-'));
+		t.after(() => rmSync(cwd, { force: true, recursive: true }));
+		const ctx = { cwd, isProjectTrusted: () => true };
+		const flags = async () => (await tool.execute('id', { task: 'flags' }, undefined, undefined, ctx)).content[0].text;
+		start({}, ctx);
+		mkdirSync(join(cwd, '.pi'));
+		writeFileSync(join(cwd, '.pi', 'settings.json'), '{}');
+		assert.equal(await flags(), 'default');
+		start({}, ctx);
+		assert.equal(await flags(), '--approve');
+	});
 	test('forces shutdown when the child ignores SIGTERM', { timeout: 10000, skip: process.platform === 'win32' }, async () => {
 		const controller = new AbortController();
 		const ctx = { cwd: process.cwd(), isProjectTrusted: () => false };

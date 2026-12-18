@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import { parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { hasTrustRequiringProjectResources, parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
@@ -39,20 +39,29 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
+function hasApprovalFlag(): boolean {
+	// Pi consumes --agent-dir and its value before parsing CLI flags.
+	const args: string[] = [];
+	for (let i = 2; i < process.argv.length; i++) {
+		const arg = process.argv[i];
+		if (arg === "--") break;
+		if (arg === "--agent-dir") i++;
+		else args.push(arg);
+	}
+	return parseArgs(args).projectTrustOverride === true;
+}
+
 async function runSubagent(
 	cwd: string,
 	task: string,
 	skills: string[],
-	projectTrusted: boolean,
+	projectTrusted: boolean | undefined,
 	signal?: AbortSignal,
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
 	if (signal?.aborted) throw new Error("Subagent aborted");
 	const args = ["--mode", "json", "-p", "--no-session"];
-	// An empty project is trusted implicitly. Don't turn that into approval
-	// for resources added since the parent started (e.g. by switching branches).
-	if (!projectTrusted) args.push("--no-approve");
-	else if (parseArgs(process.argv.slice(2)).projectTrustOverride === true) args.push("--approve");
+	if (projectTrusted !== undefined) args.push(projectTrusted ? "--approve" : "--no-approve");
 
 	for (const skill of skills) {
 		args.push("--skill", skill);
@@ -184,6 +193,13 @@ export default function (pi: ExtensionAPI) {
 		return;
 	}
 
+	// Snapshot at session start: a project with no gated resources is trusted
+	// implicitly, which must not approve new resources after a branch switch.
+	let approvedCwd: string | undefined;
+	pi.on("session_start", (_event, ctx) => {
+		approvedCwd = ctx.isProjectTrusted() && hasTrustRequiringProjectResources(ctx.cwd) ? ctx.cwd : undefined;
+	});
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
@@ -195,7 +211,8 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], ctx.isProjectTrusted(), signal, onUpdate);
+			const trusted = !ctx.isProjectTrusted() ? false : approvedCwd === ctx.cwd || hasApprovalFlag() ? true : undefined;
+			const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], trusted, signal, onUpdate);
 			return {
 				content: [{ type: "text", text: output || "(no output)" }],
 				details: undefined,
