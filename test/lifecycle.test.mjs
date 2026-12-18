@@ -13,7 +13,7 @@ process.argv[1] = fileURLToPath(new URL('./fake-pi.mjs', import.meta.url));
 delete process.env.PI_SUBAGENT_LITE_DISABLE;
 let tool, cwd;
 register({ registerTool(value) { tool = value; } });
-const run = (task, signal, update) => tool.execute('id', { task }, signal, update, { cwd });
+const run = (task, signal, update) => tool.execute('id', { task }, signal, update, { cwd, isProjectTrusted: () => false });
 
 beforeEach(() => {
 	cwd = mkdtempSync(join(tmpdir(), 'subagent-test-'));
@@ -75,6 +75,7 @@ test('bounds final output and rejects oversized JSON events', async () => {
 	const result = await run('huge');
 	assert.equal(result.content[0].text, 'x'.repeat(65536) + '\n[truncated]');
 	await assert.rejects(run('oversized event'), /size limit/);
+	assert.equal((await run('replacement')).content[0].text, 'replacement');
 });
 
 test('retains the last text reply without repeating it in later progress updates', async () => {

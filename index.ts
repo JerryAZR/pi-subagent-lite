@@ -5,7 +5,8 @@
  * Optionally loads startup skills via --skill flags.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { waitForClose } from "./shutdown.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -51,46 +52,6 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 		return { command: process.execPath, args };
 	}
 	return { command: "pi", args };
-}
-
-// Pi's bash tool starts a detached shell. Capture its group before signaling
-// Pi, while the parent-child relationships are still available.
-function processGroups(root: number): Set<number> {
-	const groups = new Set([root]);
-	const leaders = new Set<number>();
-	const children = new Map<number, number[]>();
-	try {
-		const rows = execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,pgid="], {
-			encoding: "utf8", timeout: 500, stdio: ["ignore", "pipe", "ignore"],
-		});
-		for (const row of rows.trim().split("\n")) {
-			const [pid, parent, group] = row.trim().split(/\s+/).map(Number);
-			if (!children.has(parent)) children.set(parent, []);
-			children.get(parent)!.push(pid);
-			if (pid === group && pid > 1) leaders.add(pid);
-		}
-	} catch {
-		// Minimal systems may not have ps. Pi's own group still works.
-		return groups;
-	}
-	const pending = [root];
-	for (const parent of pending) {
-		for (const child of children.get(parent) ?? []) {
-			if (leaders.has(child)) groups.add(child);
-			pending.push(child);
-		}
-	}
-	return groups;
-}
-
-function signalGroups(groups: Set<number>, signal: NodeJS.Signals | 0): void {
-	for (const group of groups) {
-		try {
-			process.kill(-group, signal);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH") groups.delete(group);
-		}
-	}
 }
 
 function hasApprovalFlag(): boolean {
@@ -145,11 +106,10 @@ async function runSubagent(
 
 		if (signal?.aborted) throw new Error("Subagent aborted");
 		const invocation = getPiInvocation(args);
-		const group = process.platform !== "win32";
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
 			shell: false,
-			detached: group,
+			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_SUBAGENT_LITE_DISABLE: "true" },
 		});
@@ -159,37 +119,7 @@ async function runSubagent(
 		let stderr = "";
 		let output = "";
 		let assistantError = "";
-		let failure: Error | undefined;
-		let escalation: NodeJS.Timeout | undefined;
-		let escalated: Promise<void> | undefined;
-		let drain: NodeJS.Timeout | undefined;
-		let groups = new Set<number>();
-		const endDrain = () => {
-			proc.stdout.destroy();
-			proc.stderr.destroy();
-		};
-		const stop = (reason: string) => {
-			if (failure) return;
-			failure = new Error(reason);
-			if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
-			if (group) {
-				groups = processGroups(proc.pid);
-				signalGroups(groups, "SIGTERM");
-			} else {
-				try {
-					execFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(proc.pid), "/T", "/F"], { timeout: 1000, stdio: "ignore" });
-				} catch {
-					proc.kill();
-				}
-			}
-			escalated = new Promise<void>((resolve) => {
-				escalation = setTimeout(() => {
-					signalGroups(groups, "SIGKILL");
-					endDrain();
-					resolve();
-				}, 5000);
-			});
-		};
+		let oversizedReply = false;
 
 		let turnCount = 0;
 		const processLine = (line: string) => {
@@ -206,7 +136,10 @@ async function runSubagent(
 					? limitResult(msg.errorMessage || `Subagent stopped: ${msg.stopReason}`) : "";
 				const parts = Array.isArray(msg.content) ? msg.content : [];
 				const text = parts.filter((c) => c?.type === "text").map((c) => c.text).join("\n");
-				if (text) output = limitResult(text);
+				if (text) {
+					oversizedReply = false;
+					output = limitResult(text);
+				}
 				if (onUpdate) {
 					turnCount++;
 					const toolCalls = parts.filter((c) => c?.type === "toolCall");
@@ -231,7 +164,7 @@ async function runSubagent(
 		};
 
 		proc.stdout.setEncoding("utf8").on("data", (data: string) => {
-			if (failure) return;
+			if (signal?.aborted) return;
 			// Scan only the new chunk, not the entire accumulated event.
 			const lines = data.split("\n");
 			for (const [i, part] of lines.entries()) {
@@ -240,7 +173,7 @@ async function runSubagent(
 					// Pi repeats the entire transcript in agent_end. Drop the rest
 					// of this line without losing the last complete assistant reply.
 					if (/^\s*\{\s*"type"\s*:\s*"message_end"\s*,\s*"message"\s*:\s*\{\s*"role"\s*:\s*"assistant"/.test(buffer)) {
-						assistantError = "Subagent assistant message exceeded the size limit";
+						oversizedReply = true;
 					}
 					skipping = true;
 					buffer = "";
@@ -249,7 +182,7 @@ async function runSubagent(
 					if (!skipping) processLine(buffer);
 					skipping = false;
 					buffer = "";
-					if (failure) return;
+					if (signal?.aborted) return;
 				}
 			}
 		});
@@ -257,32 +190,14 @@ async function runSubagent(
 			stderr = (stderr + data).slice(-MAX_STDERR_CHARS);
 		});
 
-		const onAbort = () => stop("Subagent aborted");
-		signal?.addEventListener("abort", onAbort, { once: true });
-		const deadline = timeoutMs ? setTimeout(() => stop(`Subagent timed out after ${timeoutMs} ms`), timeoutMs) : undefined;
-		await new Promise<void>((resolve) => {
-			proc.once("error", (err) => { failure ??= err; });
-			proc.once("exit", () => {
-				// A descendant may keep the CLI's pipes open indefinitely.
-				clearTimeout(deadline);
-				drain = setTimeout(endDrain, 500);
-			});
-			proc.once("close", () => resolve());
-		});
-		clearTimeout(drain);
-		clearTimeout(deadline);
-		// A process group may outlive both its leader and its pipes.
-		signalGroups(groups, 0);
-		if (groups.size) await escalated;
-		else clearTimeout(escalation);
-		signal?.removeEventListener("abort", onAbort);
-		if (failure) throw failure;
+		await waitForClose(proc, signal, timeoutMs);
 		if (buffer) processLine(buffer);
 		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
 		if (proc.exitCode !== 0) {
 			throw new Error(stderr.trim() || assistantError || `Subagent exited with code ${proc.exitCode}`);
 		}
 		if (assistantError) throw new Error(assistantError);
+		if (oversizedReply) throw new Error("Subagent assistant message exceeded the size limit");
 		return output;
 	} finally {
 		if (tmpDir) {

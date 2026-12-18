@@ -32,7 +32,11 @@ switch (process.argv.at(-1)) {
 		console.log(message('x'.repeat(100000)));
 		break;
 	case 'Task: oversized event':
+	case 'Task: replacement':
+		console.log(message('stale'));
 		console.log(message('x'.repeat(9 * 1024 * 1024)));
+		console.log(message('', { content: [] }));
+		if (process.argv.at(-1) === 'Task: replacement') console.log(message('replacement'));
 		break;
 	case 'Task: transcript': {
 		const aggregate = JSON.stringify({ type: 'agent_end', messages: ['x'.repeat(9 * 1024 * 1024)] });
