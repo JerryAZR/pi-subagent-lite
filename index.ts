@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import { hasTrustRequiringProjectResources, parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
@@ -44,7 +44,10 @@ function hasApprovalFlag(): boolean {
 	const args: string[] = [];
 	for (let i = 2; i < process.argv.length; i++) {
 		const arg = process.argv[i];
-		if (arg === "--") break;
+		if (arg === "--") {
+			args.push(...process.argv.slice(i));
+			break;
+		}
 		if (arg === "--agent-dir") i++;
 		else args.push(arg);
 	}
@@ -193,11 +196,13 @@ export default function (pi: ExtensionAPI) {
 		return;
 	}
 
-	// Snapshot at session start: a project with no gated resources is trusted
-	// implicitly, which must not approve new resources after a branch switch.
-	let approvedCwd: string | undefined;
-	pi.on("session_start", (_event, ctx) => {
-		approvedCwd = ctx.isProjectTrusted() && hasTrustRequiringProjectResources(ctx.cwd) ? ctx.cwd : undefined;
+	// Pi emits project_trust only when evaluating gated resources, not when
+	// it implicitly trusts an empty project. Observe the check without voting;
+	// isProjectTrusted() below provides the actual outcome, including denials.
+	let checkedCwd: string | undefined;
+	pi.on("project_trust", (event) => {
+		checkedCwd = event.cwd;
+		return { trusted: "undecided" };
 	});
 
 	pi.registerTool({
@@ -211,7 +216,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const trusted = !ctx.isProjectTrusted() ? false : approvedCwd === ctx.cwd || hasApprovalFlag() ? true : undefined;
+			let trusted: boolean | undefined;
+			if (!ctx.isProjectTrusted()) trusted = false;
+			else if (checkedCwd === ctx.cwd || hasApprovalFlag()) trusted = true;
 			const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], trusted, signal, onUpdate);
 			return {
 				content: [{ type: "text", text: output || "(no output)" }],

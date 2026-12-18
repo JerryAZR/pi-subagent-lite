@@ -19,10 +19,10 @@ if (process.argv.includes('--no-session')) {
 } else {
 	process.argv[1] = fileURLToPath(import.meta.url);
 	delete process.env.PI_SUBAGENT_LITE_DISABLE;
-	let tool, start;
+	let tool, checkTrust;
 	register({
 		registerTool(value) { tool = value; },
-		on(event, callback) { if (event === 'session_start') start = callback; },
+		on(event, callback) { if (event === 'project_trust') checkTrust = callback; },
 	});
 	for (const [trusted, flags, expected] of [
 		[false, [], '--no-approve'],
@@ -32,6 +32,7 @@ if (process.argv.includes('--no-session')) {
 		[true, ['-a'], '--approve'],
 		[true, ['--agent-dir', '--approve'], 'default'],
 		[true, ['--', '--approve'], 'default'],
+		[true, ['--name', '--', '--approve'], '--approve'],
 	]) {
 		test(`trust=${trusted}, parent flags=${flags}: child uses ${expected}`, async () => {
 			process.argv.splice(2, Infinity, ...flags);
@@ -40,18 +41,19 @@ if (process.argv.includes('--no-session')) {
 			assert.equal(result.content[0].text, expected);
 		});
 	}
-	test('only propagates implicit session trust when resources existed at session start', async t => {
+	test('forwards session approval only after Pi evaluated trust, not when resources appeared later', async t => {
 		process.argv.splice(2);
 		const cwd = mkdtempSync(join(tmpdir(), 'trust-test-'));
 		t.after(() => rmSync(cwd, { force: true, recursive: true }));
 		const ctx = { cwd, isProjectTrusted: () => true };
 		const flags = async () => (await tool.execute('id', { task: 'flags' }, undefined, undefined, ctx)).content[0].text;
-		start({}, ctx);
 		mkdirSync(join(cwd, '.pi'));
 		writeFileSync(join(cwd, '.pi', 'settings.json'), '{}');
 		assert.equal(await flags(), 'default');
-		start({}, ctx);
+		assert.deepEqual(await checkTrust({ type: 'project_trust', cwd }), { trusted: 'undecided' });
 		assert.equal(await flags(), '--approve');
+		ctx.isProjectTrusted = () => false;
+		assert.equal(await flags(), '--no-approve');
 	});
 	test('forces shutdown when the child ignores SIGTERM', { timeout: 10000, skip: process.platform === 'win32' }, async () => {
 		const controller = new AbortController();
