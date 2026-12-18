@@ -6,11 +6,12 @@
  */
 
 import { spawn } from "node:child_process";
+import { waitForClose } from "./shutdown.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
@@ -47,7 +48,11 @@ async function runSubagent(
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
 	if (signal?.aborted) throw new Error("Subagent aborted");
-	const args = ["--mode", "json", "-p", "--no-session", projectTrusted ? "--approve" : "--no-approve"];
+	const args = ["--mode", "json", "-p", "--no-session"];
+	// An empty project is trusted implicitly. Don't turn that into approval
+	// for resources added since the parent started (e.g. by switching branches).
+	if (!projectTrusted) args.push("--no-approve");
+	else if (parseArgs(process.argv.slice(2)).projectTrustOverride === true) args.push("--approve");
 
 	for (const skill of skills) {
 		args.push("--skill", skill);
@@ -76,6 +81,7 @@ async function runSubagent(
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
 			shell: false,
+			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_SUBAGENT_LITE_DISABLE: "true" },
 		});
@@ -134,33 +140,10 @@ async function runSubagent(
 			stderr += data.toString();
 		});
 
-		const exitCode = await new Promise<number>((resolve) => {
-			let escalation: NodeJS.Timeout | undefined;
-			const onAbort = () => {
-				proc.kill("SIGTERM");
-				escalation = setTimeout(() => {
-					if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-					// Descendants may still hold inherited pipes open after Pi exits.
-					proc.stdout.destroy();
-					proc.stderr.destroy();
-				}, 5000);
-			};
-			signal?.addEventListener("abort", onAbort, { once: true });
-
-			proc.on("close", (code) => {
-				clearTimeout(escalation);
-				signal?.removeEventListener("abort", onAbort);
-				if (buffer.trim()) processLine(buffer);
-				resolve(code ?? 0);
-			});
-			proc.on("error", () => {
-				clearTimeout(escalation);
-				signal?.removeEventListener("abort", onAbort);
-				resolve(1);
-			});
-		});
-
-		if (signal?.aborted) throw new Error("Subagent aborted");
+		await waitForClose(proc, signal);
+		if (buffer.trim()) processLine(buffer);
+		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
+		const exitCode = proc.exitCode;
 
 		if (exitCode !== 0) {
 			throw new Error(stderr || `Subagent exited with code ${exitCode}`);
@@ -212,19 +195,11 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			try {
-				const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], ctx.isProjectTrusted(), signal, onUpdate);
-				return {
-					content: [{ type: "text", text: output || "(no output)" }],
-					details: undefined,
-				};
-			} catch (err: any) {
-				return {
-					content: [{ type: "text", text: err.message || String(err) }],
-					details: undefined,
-					isError: true,
-				};
-			}
+			const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], ctx.isProjectTrusted(), signal, onUpdate);
+			return {
+				content: [{ type: "text", text: output || "(no output)" }],
+				details: undefined,
+			};
 		},
 
 		renderCall(args, theme) {
@@ -237,8 +212,11 @@ export default function (pi: ExtensionAPI) {
 			return new Text(text, 0, 0);
 		},
 
-		renderResult(result, options, theme) {
+		renderResult(result, options, theme, context) {
 			const output = result.content.find((c) => c.type === "text")?.text ?? "";
+			if (context?.isError) {
+				return new Text(theme.fg("error", `✗ ${output || "Subagent failed"}`), 0, 0);
+			}
 			if (options.isPartial) {
 				return new Text(theme.fg("muted", output || "Subagent running..."), 0, 0);
 			}
