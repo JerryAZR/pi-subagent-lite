@@ -57,6 +57,14 @@ Run a subagent with skills ["code-review"] to review src/auth.ts
 
 You can also invoke multiple subagents in parallel by making separate tool calls in the same turn.
 
+## Execution limits
+
+Each subagent has a 10-minute timeout. Set `PI_SUBAGENT_TIMEOUT_MS` before starting Pi to change it (milliseconds, `0` disables the timeout). For example, `PI_SUBAGENT_TIMEOUT_MS=120000 pi` allows two minutes per subagent.
+
+Cancellation and timeout request termination, then force-stop the process after five seconds if needed. On POSIX this includes the subagent's process group. Failures are reported as tool errors.
+
+The tool retains the latest assistant reply (up to 65,536 characters, marked if truncated) and the last 8,192 characters of stderr. Individual JSON events larger than 8,388,608 characters stop the subagent with an error.
+
 ## Tool Parameters
 
 | Parameter | Type | Required | Description |

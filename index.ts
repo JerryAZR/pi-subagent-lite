@@ -6,7 +6,6 @@
  */
 
 import { spawn } from "node:child_process";
-import { waitForClose } from "./shutdown.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,6 +15,21 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const MAX_TASK_ARG_LENGTH = 4000;
+const MAX_EVENT_CHARS = 8 * 1024 * 1024;
+const MAX_RESULT_CHARS = 64 * 1024;
+const MAX_STDERR_CHARS = 8192;
+
+function getTimeoutMs(): number {
+	const value = process.env.PI_SUBAGENT_TIMEOUT_MS?.trim() || "600000";
+	if (!/^\d+$/.test(value) || Number(value) > 2_147_483_647) {
+		throw new Error("PI_SUBAGENT_TIMEOUT_MS must be an integer from 0 to 2147483647");
+	}
+	return Number(value);
+}
+
+function limitResult(text: string): string {
+	return text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n[truncated]` : text;
+}
 
 const MINIMAL_SYSTEM_PROMPT = `You are a subagent running in an isolated pi process with access to file system and shell tools.
 
@@ -63,6 +77,7 @@ async function runSubagent(
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
 	if (signal?.aborted) throw new Error("Subagent aborted");
+	const timeoutMs = getTimeoutMs();
 	const args = ["--mode", "json", "-p", "--no-session"];
 	if (projectTrusted !== undefined) args.push(projectTrusted ? "--approve" : "--no-approve");
 
@@ -90,37 +105,57 @@ async function runSubagent(
 
 		if (signal?.aborted) throw new Error("Subagent aborted");
 		const invocation = getPiInvocation(args);
+		const group = process.platform !== "win32";
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
 			shell: false,
-			detached: process.platform !== "win32",
+			detached: group,
 			stdio: ["ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_SUBAGENT_LITE_DISABLE: "true" },
 		});
 
 		let buffer = "";
 		let stderr = "";
-		const messages: Message[] = [];
+		let output = "";
+		let assistantError = "";
+		let failure: Error | undefined;
+		let escalation: NodeJS.Timeout | undefined;
+
+		// On POSIX, signal the whole group so descendants cannot hold the pipes open.
+		const terminate = (name: NodeJS.Signals) => {
+			if (!proc.pid) return;
+			try {
+				if (group) process.kill(-proc.pid, name);
+				else proc.kill(name);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "ESRCH") failure = err as Error;
+			}
+		};
+		const stop = (reason: string) => {
+			if (failure) return;
+			failure = new Error(reason);
+			terminate("SIGTERM");
+			escalation = setTimeout(() => terminate("SIGKILL"), 5000);
+		};
 
 		let turnCount = 0;
 		const processLine = (line: string) => {
 			if (!line.trim()) return;
-			let event: any;
+			let event: { type?: string; message?: Message } | null;
 			try {
 				event = JSON.parse(line);
 			} catch {
 				return;
 			}
-			if (event.type === "message_end" && event.message) {
-				const msg = event.message as Message;
-				messages.push(msg);
-				if (msg.role === "assistant" && onUpdate) {
+			if (event?.type === "message_end" && event.message?.role === "assistant") {
+				const msg = event.message;
+				assistantError = msg.stopReason === "error" || msg.stopReason === "aborted"
+					? limitResult(msg.errorMessage || `Subagent stopped: ${msg.stopReason}`) : "";
+				const parts = Array.isArray(msg.content) ? msg.content : [];
+				output = limitResult(parts.filter((c) => c?.type === "text").map((c) => c.text).join("\n"));
+				if (onUpdate) {
 					turnCount++;
-					const toolCalls = msg.content.filter((c) => c.type === "toolCall");
-					const textParts = msg.content
-						.filter((c) => c.type === "text")
-						.map((c) => c.text)
-						.join("");
+					const toolCalls = parts.filter((c) => c?.type === "toolCall");
 					let updateText = "";
 					if (toolCalls.length > 0) {
 						const counts = new Map<string, number>();
@@ -132,45 +167,54 @@ async function runSubagent(
 					} else {
 						updateText = `Turn ${turnCount}: thinking...`;
 					}
-					if (textParts) {
-						const preview = textParts.length > 60 ? textParts.slice(0, 60) + "..." : textParts;
+					if (output) {
+						const preview = output.length > 60 ? output.slice(0, 60) + "..." : output;
 						updateText += `\n${preview}`;
 					}
-					onUpdate({ content: [{ type: "text", text: updateText }], details: undefined });
+					onUpdate({ content: [{ type: "text", text: limitResult(updateText) }], details: undefined });
 				}
 			}
 		};
 
-		proc.stdout.on("data", (data) => {
-			buffer += data.toString();
-			const lines = buffer.split("\n");
-			buffer = lines.pop() || "";
-			for (const line of lines) processLine(line);
-		});
-
-		proc.stderr.on("data", (data) => {
-			stderr += data.toString();
-		});
-
-		await waitForClose(proc, signal);
-		if (buffer.trim()) processLine(buffer);
-		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
-		const exitCode = proc.exitCode;
-
-		if (exitCode !== 0) {
-			throw new Error(stderr || `Subagent exited with code ${exitCode}`);
-		}
-
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const msg = messages[i];
-			if (msg.role === "assistant") {
-				for (const part of msg.content) {
-					if (part.type === "text") return part.text ?? "";
+		proc.stdout.setEncoding("utf8").on("data", (data: string) => {
+			if (failure) return;
+			// Scan only the new chunk, not the entire accumulated event.
+			const lines = data.split("\n");
+			for (const [i, part] of lines.entries()) {
+				buffer += part;
+				if (buffer.length > MAX_EVENT_CHARS) {
+					stop("Subagent JSON event exceeded the size limit");
+					return;
+				}
+				if (i < lines.length - 1) {
+					processLine(buffer);
+					buffer = "";
+					if (failure) return;
 				}
 			}
-		}
+		});
+		proc.stderr.setEncoding("utf8").on("data", (data: string) => {
+			stderr = (stderr + data).slice(-MAX_STDERR_CHARS);
+		});
 
-		return "";
+		const onAbort = () => stop("Subagent aborted");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		const deadline = timeoutMs ? setTimeout(() => stop(`Subagent timed out after ${timeoutMs} ms`), timeoutMs) : undefined;
+		await new Promise<void>((resolve) => {
+			proc.once("error", (err) => { failure ??= err; });
+			proc.once("close", () => resolve());
+		});
+		clearTimeout(deadline);
+		clearTimeout(escalation);
+		signal?.removeEventListener("abort", onAbort);
+		if (failure) throw failure;
+		if (buffer) processLine(buffer);
+		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
+		if (proc.exitCode !== 0) {
+			throw new Error(stderr.trim() || assistantError || `Subagent exited with code ${proc.exitCode}`);
+		}
+		if (assistantError) throw new Error(assistantError);
+		return output;
 	} finally {
 		if (tmpDir) {
 			try {
@@ -238,7 +282,7 @@ export default function (pi: ExtensionAPI) {
 
 		renderResult(result, options, theme, context) {
 			const output = result.content.find((c) => c.type === "text")?.text ?? "";
-			if (context?.isError) {
+			if (context.isError) {
 				return new Text(theme.fg("error", `✗ ${output || "Subagent failed"}`), 0, 0);
 			}
 			if (options.isPartial) {
