@@ -16,6 +16,21 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const MAX_TASK_ARG_LENGTH = 4000;
+const MAX_EVENT_CHARS = 8 * 1024 * 1024;
+const MAX_RESULT_CHARS = 64 * 1024;
+const MAX_STDERR_CHARS = 8192;
+
+function getTimeoutMs(): number {
+	const value = process.env.PI_SUBAGENT_TIMEOUT_MS?.trim() || "600000";
+	if (!/^\d+$/.test(value) || Number(value) > 2_147_483_647) {
+		throw new Error("PI_SUBAGENT_TIMEOUT_MS must be an integer from 0 to 2147483647");
+	}
+	return Number(value);
+}
+
+function limitResult(text: string): string {
+	return text.length > MAX_RESULT_CHARS ? `${text.slice(0, MAX_RESULT_CHARS)}\n[truncated]` : text;
+}
 
 const MINIMAL_SYSTEM_PROMPT = `You are a subagent running in an isolated pi process with access to file system and shell tools.
 
@@ -63,6 +78,7 @@ async function runSubagent(
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
 	if (signal?.aborted) throw new Error("Subagent aborted");
+	const timeoutMs = getTimeoutMs();
 	const args = ["--mode", "json", "-p", "--no-session"];
 	if (projectTrusted !== undefined) args.push(projectTrusted ? "--approve" : "--no-approve");
 
@@ -99,28 +115,34 @@ async function runSubagent(
 		});
 
 		let buffer = "";
+		let skipping = false;
 		let stderr = "";
-		const messages: Message[] = [];
+		let output = "";
+		let assistantError = "";
+		let oversizedReply = false;
 
 		let turnCount = 0;
 		const processLine = (line: string) => {
 			if (!line.trim()) return;
-			let event: any;
+			let event: { type?: string; message?: Message } | null;
 			try {
 				event = JSON.parse(line);
 			} catch {
 				return;
 			}
-			if (event.type === "message_end" && event.message) {
-				const msg = event.message as Message;
-				messages.push(msg);
-				if (msg.role === "assistant" && onUpdate) {
+			if (event?.type === "message_end" && event.message?.role === "assistant") {
+				const msg = event.message;
+				assistantError = msg.stopReason === "error" || msg.stopReason === "aborted"
+					? limitResult(msg.errorMessage || `Subagent stopped: ${msg.stopReason}`) : "";
+				const parts = Array.isArray(msg.content) ? msg.content : [];
+				const text = parts.filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+				if (text) {
+					oversizedReply = false;
+					output = limitResult(text);
+				}
+				if (onUpdate) {
 					turnCount++;
-					const toolCalls = msg.content.filter((c) => c.type === "toolCall");
-					const textParts = msg.content
-						.filter((c) => c.type === "text")
-						.map((c) => c.text)
-						.join("");
+					const toolCalls = parts.filter((c) => c?.type === "toolCall");
 					let updateText = "";
 					if (toolCalls.length > 0) {
 						const counts = new Map<string, number>();
@@ -132,45 +154,59 @@ async function runSubagent(
 					} else {
 						updateText = `Turn ${turnCount}: thinking...`;
 					}
-					if (textParts) {
-						const preview = textParts.length > 60 ? textParts.slice(0, 60) + "..." : textParts;
+					if (text) {
+						const preview = text.length > 60 ? text.slice(0, 60) + "..." : text;
 						updateText += `\n${preview}`;
 					}
-					onUpdate({ content: [{ type: "text", text: updateText }], details: undefined });
+					onUpdate({ content: [{ type: "text", text: limitResult(updateText) }], details: undefined });
 				}
 			}
 		};
 
-		proc.stdout.on("data", (data) => {
-			buffer += data.toString();
-			const lines = buffer.split("\n");
-			buffer = lines.pop() || "";
-			for (const line of lines) processLine(line);
-		});
-
-		proc.stderr.on("data", (data) => {
-			stderr += data.toString();
-		});
-
-		await waitForClose(proc, signal);
-		if (buffer.trim()) processLine(buffer);
-		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
-		const exitCode = proc.exitCode;
-
-		if (exitCode !== 0) {
-			throw new Error(stderr || `Subagent exited with code ${exitCode}`);
-		}
-
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const msg = messages[i];
-			if (msg.role === "assistant") {
-				for (const part of msg.content) {
-					if (part.type === "text") return part.text ?? "";
+		proc.stdout.setEncoding("utf8").on("data", (data: string) => {
+			if (signal?.aborted) return;
+			// Scan only the new chunk, not the entire accumulated event.
+			const lines = data.split("\n");
+			for (const [i, part] of lines.entries()) {
+				if (!skipping) buffer += part;
+				if (buffer.length > MAX_EVENT_CHARS) {
+					// Pi repeats the entire transcript in agent_end. Drop the rest
+					// of this line without losing the last complete assistant reply.
+					// If the event or role is still unknown at the cutoff, don't
+					// silently return stale text from a preceding turn.
+					const prefix = buffer.slice(0, 512);
+					// An agent_end transcript has `messages` (plural); a message_end
+					// has `message`. Either key may precede the event type.
+					const transcript = /^\s*\{\s*"messages"\s*:\s*\[/.test(prefix);
+					const type = /^\s*\{\s*"type"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
+					const role = /"message"\s*:\s*\{\s*"role"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
+					if (!transcript && (!type || type === "message_end") && (!role || role === "assistant")) {
+						oversizedReply = true;
+					}
+					skipping = true;
+					buffer = "";
+				}
+				if (i < lines.length - 1) {
+					if (!skipping) processLine(buffer);
+					skipping = false;
+					buffer = "";
+					if (signal?.aborted) return;
 				}
 			}
-		}
+		});
+		proc.stderr.setEncoding("utf8").on("data", (data: string) => {
+			stderr = (stderr + data).slice(-MAX_STDERR_CHARS);
+		});
 
-		return "";
+		await waitForClose(proc, signal, timeoutMs);
+		if (buffer) processLine(buffer);
+		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
+		if (proc.exitCode !== 0) {
+			throw new Error(stderr.trim() || assistantError || `Subagent exited with code ${proc.exitCode}`);
+		}
+		if (assistantError) throw new Error(assistantError);
+		if (oversizedReply) throw new Error("Subagent assistant message exceeded the size limit");
+		return output;
 	} finally {
 		if (tmpDir) {
 			try {
