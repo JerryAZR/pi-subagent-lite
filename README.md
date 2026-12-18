@@ -61,9 +61,9 @@ You can also invoke multiple subagents in parallel by making separate tool calls
 
 Each subagent has a 10-minute timeout. Set `PI_SUBAGENT_TIMEOUT_MS` before starting Pi to change it (milliseconds, `0` disables the timeout). For example, `PI_SUBAGENT_TIMEOUT_MS=120000 pi` allows two minutes per subagent.
 
-Cancellation and timeout request termination, then force-stop the process after five seconds if needed. On POSIX this includes the subagent's process group. Failures are reported as tool errors.
+On POSIX, cancellation and timeout send SIGTERM and escalate to SIGKILL after five seconds if needed. The extension targets Pi's process group and uses `/bin/ps` when available to find detached child groups such as active Bash commands. This is best-effort, not a sandbox: already reparented commands may escape detection. Windows uses `taskkill /T /F` with a direct-child fallback. Failures are reported as tool errors.
 
-The tool retains the latest assistant reply (up to 65,536 characters, marked if truncated) and the last 8,192 characters of stderr. Individual JSON events larger than 8,388,608 characters stop the subagent with an error.
+The tool retains the latest assistant reply (up to 65,536 characters, marked if truncated) and the last 8,192 characters of stderr. The tool skips oversized transcript events. An assistant reply exceeding the 8,388,608-character JSON event limit is reported as an error unless a later reply replaces it.
 
 ## Tool Parameters
 

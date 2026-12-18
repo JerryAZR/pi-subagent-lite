@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 
 if (!process.argv.includes('--append-system-prompt')) process.exit(0);
 const prompt = process.argv[process.argv.indexOf('--append-system-prompt') + 1];
@@ -31,8 +32,44 @@ switch (process.argv.at(-1)) {
 		console.log(message('x'.repeat(100000)));
 		break;
 	case 'Task: oversized event':
-		process.stdout.write('x'.repeat(9 * 1024 * 1024));
+		console.log(message('x'.repeat(9 * 1024 * 1024)));
 		break;
+	case 'Task: transcript': {
+		const aggregate = JSON.stringify({ type: 'agent_end', messages: ['x'.repeat(9 * 1024 * 1024)] });
+		console.log(aggregate);
+		console.log(message('complete'));
+		process.stdout.write(aggregate);
+		break;
+	}
+	case 'Task: thinking':
+		console.log(message('answer'));
+		console.log(message('', { content: [{ type: 'thinking', thinking: '...' }] }));
+		console.log(message('', { content: [] }));
+		break;
+	case 'Task: pipes': {
+		const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], {
+			stdio: ['ignore', 'inherit', 'inherit'], detached: true,
+		});
+		writeFileSync('descendant', String(child.pid));
+		child.unref();
+		console.log(message('done'));
+		break;
+	}
+	case 'Task: descendants': {
+		const pids = [];
+		for (const detached of [true, false]) {
+			const child = spawn(process.execPath, ['-e', `
+				process.on('SIGTERM', () => {});
+				setTimeout(() => process.exit(1), 12000);
+				console.log('started');
+			`], { detached, stdio: ['ignore', 'pipe', 'ignore'] });
+			await new Promise(resolve => child.stdout.once('data', resolve));
+			pids.push(child.pid);
+		}
+		writeFileSync('descendants', JSON.stringify(pids));
+		console.log(message('ready'));
+		break;
+	}
 	default:
 		console.log('not json');
 		console.log(message('first'));

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
@@ -73,6 +75,47 @@ test('bounds final output and rejects oversized JSON events', async () => {
 	const result = await run('huge');
 	assert.equal(result.content[0].text, 'x'.repeat(65536) + '\n[truncated]');
 	await assert.rejects(run('oversized event'), /size limit/);
+});
+
+test('retains the last text reply without repeating it in later progress updates', async () => {
+	const updates = [];
+	const result = await run('thinking', undefined, update => updates.push(update.content[0].text));
+	assert.equal(result.content[0].text, 'answer');
+	assert.doesNotMatch(updates.at(-1), /answer/);
+});
+
+test('skips oversized transcript lines before and after the answer', async () => {
+	assert.equal((await run('transcript')).content[0].text, 'complete');
+});
+
+test('bounds pipe draining after CLI exit', { skip: process.platform === 'win32', timeout: 3000 }, async () => {
+	process.env.PI_SUBAGENT_TIMEOUT_MS = '0';
+	const result = await run('pipes');
+	const pid = Number(readFileSync(join(cwd, 'descendant'), 'utf8'));
+	try { process.kill(pid, 'SIGKILL'); } catch (error) { assert.equal(error.code, 'ESRCH'); }
+	assert.equal(result.content[0].text, 'done');
+});
+
+test('kills detached and same-group children even if the CLI and its pipes exit first', {
+	skip: process.platform === 'win32', timeout: 10000,
+}, async () => {
+	const controller = new AbortController();
+	await assert.rejects(run('descendants', controller.signal, update => {
+		if (update.content[0].text.includes('ready')) controller.abort();
+	}), /aborted/);
+	const pids = JSON.parse(readFileSync(join(cwd, 'descendants'), 'utf8'));
+	await sleep(100);
+	for (const pid of pids) {
+		// Orphaned children may be zombies until the system reaps them.
+		const state = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+		assert.match(state.stdout.trim(), /^(Z.*)?$/, `descendant ${pid} still running`);
+	}
+});
+
+test('legacy Pi hosts can render without a context argument', () => {
+	const theme = { fg: (_, text) => text };
+	const result = { content: [{ type: 'text', text: 'ok' }] };
+	assert.match(tool.renderResult(result, {}, theme).render(80).join(''), /✓.*ok/);
 });
 
 test('renders failures without a success marker', () => {
