@@ -48,7 +48,8 @@ switch (process.argv.at(-1)) {
 		const aggregate = JSON.stringify({ type: 'agent_end', messages: ['x'.repeat(9 * 1024 * 1024)] });
 		console.log(aggregate);
 		console.log(message('complete'));
-		process.stdout.write(aggregate);
+		console.log(aggregate);
+		process.stdout.write(JSON.stringify({ messages: ['x'.repeat(9 * 1024 * 1024)], type: 'agent_end' }));
 		break;
 	}
 	case 'Task: thinking':

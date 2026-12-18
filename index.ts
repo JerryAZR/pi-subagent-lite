@@ -175,9 +175,14 @@ async function runSubagent(
 					// If the event or role is still unknown at the cutoff, don't
 					// silently return stale text from a preceding turn.
 					const prefix = buffer.slice(0, 512);
+					// An agent_end transcript has `messages` (plural); a message_end
+					// has `message`. Either key may precede the event type.
+					const transcript = /^\s*\{\s*"messages"\s*:\s*\[/.test(prefix);
 					const type = /^\s*\{\s*"type"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
 					const role = /"message"\s*:\s*\{\s*"role"\s*:\s*"(\w+)"/.exec(prefix)?.[1];
-					if (!type || (type === "message_end" && (!role || role === "assistant"))) oversizedReply = true;
+					if (!transcript && (!type || type === "message_end") && (!role || role === "assistant")) {
+						oversizedReply = true;
+					}
 					skipping = true;
 					buffer = "";
 				}
