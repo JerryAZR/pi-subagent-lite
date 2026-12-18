@@ -6,13 +6,14 @@
  */
 
 import { spawn } from "node:child_process";
+import { waitForClose } from "./shutdown.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Message } from "@mariozechner/pi-ai";
-import { type AgentToolResult, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Text } from "@mariozechner/pi-tui";
-import { Type } from "@sinclair/typebox";
+import type { Message } from "@earendil-works/pi-ai";
+import { parseArgs, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 
 const MAX_TASK_ARG_LENGTH = 4000;
 
@@ -38,14 +39,32 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
+function hasApprovalFlag(): boolean {
+	// Pi consumes --agent-dir and its value before parsing CLI flags.
+	const args: string[] = [];
+	for (let i = 2; i < process.argv.length; i++) {
+		const arg = process.argv[i];
+		if (arg === "--") {
+			args.push(...process.argv.slice(i));
+			break;
+		}
+		if (arg === "--agent-dir") i++;
+		else args.push(arg);
+	}
+	return parseArgs(args).projectTrustOverride === true;
+}
+
 async function runSubagent(
 	cwd: string,
 	task: string,
 	skills: string[],
+	projectTrusted: boolean | undefined,
 	signal?: AbortSignal,
 	onUpdate?: (result: AgentToolResult) => void,
 ): Promise<string> {
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	if (signal?.aborted) throw new Error("Subagent aborted");
+	const args = ["--mode", "json", "-p", "--no-session"];
+	if (projectTrusted !== undefined) args.push(projectTrusted ? "--approve" : "--no-approve");
 
 	for (const skill of skills) {
 		args.push("--skill", skill);
@@ -54,7 +73,7 @@ async function runSubagent(
 	let tmpDir: string | null = null;
 
 	try {
-		onUpdate?.({ content: [{ type: "text", text: "Subagent running..." }] });
+		onUpdate?.({ content: [{ type: "text", text: "Subagent running..." }], details: undefined });
 
 		tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
 		const promptFile = path.join(tmpDir, "prompt.md");
@@ -69,10 +88,12 @@ async function runSubagent(
 			args.push(`Task: ${task}`);
 		}
 
+		if (signal?.aborted) throw new Error("Subagent aborted");
 		const invocation = getPiInvocation(args);
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
 			shell: false,
+			detached: process.platform !== "win32",
 			stdio: ["ignore", "pipe", "pipe"],
 			env: { ...process.env, PI_SUBAGENT_LITE_DISABLE: "true" },
 		});
@@ -91,14 +112,14 @@ async function runSubagent(
 				return;
 			}
 			if (event.type === "message_end" && event.message) {
-				const msg = event.message as Message & { content: any[] };
+				const msg = event.message as Message;
 				messages.push(msg);
 				if (msg.role === "assistant" && onUpdate) {
 					turnCount++;
-					const toolCalls = (msg.content ?? []).filter((c: any) => c.type === "toolCall");
-					const textParts = (msg.content ?? [])
-						.filter((c: any) => c.type === "text")
-						.map((c: any) => c.text)
+					const toolCalls = msg.content.filter((c) => c.type === "toolCall");
+					const textParts = msg.content
+						.filter((c) => c.type === "text")
+						.map((c) => c.text)
 						.join("");
 					let updateText = "";
 					if (toolCalls.length > 0) {
@@ -115,7 +136,7 @@ async function runSubagent(
 						const preview = textParts.length > 60 ? textParts.slice(0, 60) + "..." : textParts;
 						updateText += `\n${preview}`;
 					}
-					onUpdate({ content: [{ type: "text", text: updateText }] });
+					onUpdate({ content: [{ type: "text", text: updateText }], details: undefined });
 				}
 			}
 		};
@@ -131,32 +152,10 @@ async function runSubagent(
 			stderr += data.toString();
 		});
 
-		const exitCode = await new Promise<number>((resolve) => {
-			const onAbort = () => {
-				proc.kill("SIGTERM");
-				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
-				}, 5000);
-			};
-
-			if (signal?.aborted) {
-				onAbort();
-			} else {
-				signal?.addEventListener("abort", onAbort, { once: true });
-			}
-
-			proc.on("close", (code) => {
-				signal?.removeEventListener("abort", onAbort);
-				if (buffer.trim()) processLine(buffer);
-				resolve(code ?? 0);
-			});
-			proc.on("error", () => {
-				signal?.removeEventListener("abort", onAbort);
-				resolve(1);
-			});
-		});
-
-		if (signal?.aborted) throw new Error("Subagent aborted");
+		await waitForClose(proc, signal);
+		if (buffer.trim()) processLine(buffer);
+		if (proc.signalCode) throw new Error(`Subagent terminated by ${proc.signalCode}`);
+		const exitCode = proc.exitCode;
 
 		if (exitCode !== 0) {
 			throw new Error(stderr || `Subagent exited with code ${exitCode}`);
@@ -197,6 +196,15 @@ export default function (pi: ExtensionAPI) {
 		return;
 	}
 
+	// Pi emits project_trust only when evaluating gated resources, not when
+	// it implicitly trusts an empty project. Observe the check without voting;
+	// isProjectTrusted() below provides the actual outcome, including denials.
+	let checkedCwd: string | undefined;
+	pi.on("project_trust", (event) => {
+		checkedCwd = event.cwd;
+		return { trusted: "undecided" };
+	});
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
@@ -208,17 +216,14 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			try {
-				const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], signal, onUpdate);
-				return {
-					content: [{ type: "text", text: output || "(no output)" }],
-				};
-			} catch (err: any) {
-				return {
-					content: [{ type: "text", text: err.message || String(err) }],
-					isError: true,
-				};
-			}
+			let trusted: boolean | undefined;
+			if (!ctx.isProjectTrusted()) trusted = false;
+			else if (checkedCwd === ctx.cwd || hasApprovalFlag()) trusted = true;
+			const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], trusted, signal, onUpdate);
+			return {
+				content: [{ type: "text", text: output || "(no output)" }],
+				details: undefined,
+			};
 		},
 
 		renderCall(args, theme) {
@@ -231,8 +236,11 @@ export default function (pi: ExtensionAPI) {
 			return new Text(text, 0, 0);
 		},
 
-		renderResult(result, options, theme) {
+		renderResult(result, options, theme, context) {
 			const output = result.content.find((c) => c.type === "text")?.text ?? "";
+			if (context?.isError) {
+				return new Text(theme.fg("error", `✗ ${output || "Subagent failed"}`), 0, 0);
+			}
 			if (options.isPartial) {
 				return new Text(theme.fg("muted", output || "Subagent running..."), 0, 0);
 			}
