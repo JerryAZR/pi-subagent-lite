@@ -6,7 +6,6 @@
   "types": "index.ts",
   "files": [
     "index.ts",
-    "types",
     "README.md",
     "LICENSE"
   ],
@@ -30,17 +29,17 @@
   },
   "homepage": "https://github.com/JerryAZR/pi-subagent-lite#readme",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@mariozechner/pi-ai": "*",
-    "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-tui": "*"
+    "@earendil-works/pi-ai": "^1.0.0",
+    "@earendil-works/pi-coding-agent": "^1.0.0",
+    "@earendil-works/pi-tui": "^1.0.0",
+    "typebox": "^1.0.0"
   },
   "devDependencies": {
-    "@sinclair/typebox": "^0.34.0",
-    "@types/node": "^20.0.0",
-    "typescript": "^5.4.0"
+    "@types/node": "^22.0.0",
+    "typescript": "^5.5.0"
   },
   "pi": {
     "extensions": ["./index.ts"]

@@ -9,10 +9,10 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Message } from "@mariozechner/pi-ai";
-import { type AgentToolResult, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Text } from "@mariozechner/pi-tui";
-import { Type } from "@sinclair/typebox";
+import type { Message } from "@earendil-works/pi-ai";
+import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 
 const MAX_TASK_ARG_LENGTH = 4000;
 
@@ -54,7 +54,7 @@ async function runSubagent(
 	let tmpDir: string | null = null;
 
 	try {
-		onUpdate?.({ content: [{ type: "text", text: "Subagent running..." }] });
+		onUpdate?.({ content: [{ type: "text", text: "Subagent running..." }], details: undefined });
 
 		tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
 		const promptFile = path.join(tmpDir, "prompt.md");
@@ -91,14 +91,14 @@ async function runSubagent(
 				return;
 			}
 			if (event.type === "message_end" && event.message) {
-				const msg = event.message as Message & { content: any[] };
+				const msg = event.message as Message;
 				messages.push(msg);
 				if (msg.role === "assistant" && onUpdate) {
 					turnCount++;
-					const toolCalls = (msg.content ?? []).filter((c: any) => c.type === "toolCall");
-					const textParts = (msg.content ?? [])
-						.filter((c: any) => c.type === "text")
-						.map((c: any) => c.text)
+					const toolCalls = msg.content.filter((c) => c.type === "toolCall");
+					const textParts = msg.content
+						.filter((c) => c.type === "text")
+						.map((c) => c.text)
 						.join("");
 					let updateText = "";
 					if (toolCalls.length > 0) {
@@ -115,7 +115,7 @@ async function runSubagent(
 						const preview = textParts.length > 60 ? textParts.slice(0, 60) + "..." : textParts;
 						updateText += `\n${preview}`;
 					}
-					onUpdate({ content: [{ type: "text", text: updateText }] });
+					onUpdate({ content: [{ type: "text", text: updateText }], details: undefined });
 				}
 			}
 		};
@@ -212,10 +212,12 @@ export default function (pi: ExtensionAPI) {
 				const output = await runSubagent(ctx.cwd, params.task, params.skills ?? [], signal, onUpdate);
 				return {
 					content: [{ type: "text", text: output || "(no output)" }],
+					details: undefined,
 				};
 			} catch (err: any) {
 				return {
 					content: [{ type: "text", text: err.message || String(err) }],
+					details: undefined,
 					isError: true,
 				};
 			}
